@@ -1,0 +1,22 @@
+{
+  "name": "mongo-mcp-auth0",
+  "version": "1.0.0",
+  "description": "Read-only MongoDB MCP server secured with Auth0 OAuth",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "@cfworker/json-schema": "^4.1.1",
+    "@modelcontextprotocol/express": "latest",
+    "@modelcontextprotocol/node": "latest",
+    "@modelcontextprotocol/server": "latest",
+    "dotenv": "latest",
+    "express": "latest",
+    "express-oauth2-jwt-bearer": "latest",
+    "mongodb": "latest",
+    "zod": "latest"
+  }
+}
