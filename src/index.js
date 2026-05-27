@@ -10,7 +10,7 @@ import { z } from "zod";
 
 dotenv.config();
 
-const requiredEnv = [
+const mcpRequiredEnv = [
   "MONGODB_URI",
   "MONGODB_DATABASE",
   "MONGODB_COLLECTION",
@@ -18,10 +18,8 @@ const requiredEnv = [
   "AUTH0_AUDIENCE",
 ];
 
-for (const key of requiredEnv) {
-  if (!process.env[key]) {
-    throw new Error(`Missing required environment variable: ${key}`);
-  }
+function getMissingEnv(keys) {
+  return keys.filter((key) => !process.env[key]);
 }
 
 const PORT = Number(process.env.PORT || "3000");
@@ -29,18 +27,47 @@ const MCP_BASE_URL = process.env.MCP_BASE_URL || `http://localhost:${PORT}`;
 const mongoDefaultLimit = Number(process.env.MONGODB_DEFAULT_LIMIT || "20");
 const mongoMaxLimit = Number(process.env.MONGODB_MAX_LIMIT || "100");
 
-const mongoClient = new MongoClient(process.env.MONGODB_URI);
-await mongoClient.connect();
+const normalizeAuth0Domain = (domain = "") =>
+  domain.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 
-const mongoCollection = mongoClient
-  .db(process.env.MONGODB_DATABASE)
-  .collection(process.env.MONGODB_COLLECTION);
+const auth0Domain = normalizeAuth0Domain(process.env.AUTH0_DOMAIN);
 
-const authMiddleware = auth({
-  issuerBaseURL: `https://${process.env.AUTH0_DOMAIN}`,
-  audience: process.env.AUTH0_AUDIENCE,
-  tokenSigningAlg: "RS256",
-});
+let mongoCollection = null;
+let mongoConnectError = null;
+let mongoClient = null;
+
+const canConfigureAuth = Boolean(auth0Domain && process.env.AUTH0_AUDIENCE);
+const authMiddleware = canConfigureAuth
+  ? auth({
+      issuerBaseURL: `https://${auth0Domain}`,
+      audience: process.env.AUTH0_AUDIENCE,
+      tokenSigningAlg: "RS256",
+    })
+  : null;
+
+async function initializeMongoConnection() {
+  if (!process.env.MONGODB_URI || !process.env.MONGODB_DATABASE || !process.env.MONGODB_COLLECTION) {
+    mongoConnectError = new Error("MongoDB configuration is incomplete.");
+    return;
+  }
+
+  try {
+    mongoClient = new MongoClient(process.env.MONGODB_URI);
+    await mongoClient.connect();
+    mongoCollection = mongoClient
+      .db(process.env.MONGODB_DATABASE)
+      .collection(process.env.MONGODB_COLLECTION);
+    mongoConnectError = null;
+    console.log("MongoDB connection established.");
+  } catch (error) {
+    mongoConnectError = error instanceof Error ? error : new Error("Unknown MongoDB error");
+    console.error("MongoDB connection failed:", mongoConnectError.message);
+  }
+}
+
+function isMcpReady() {
+  return Boolean(mongoCollection && authMiddleware);
+}
 
 function createServer() {
   const server = new McpServer({
@@ -58,6 +85,10 @@ function createServer() {
       limit: z.number().int().min(1).max(mongoMaxLimit).default(mongoDefaultLimit),
     },
     async ({ filter = {}, projection, sort, limit = mongoDefaultLimit }) => {
+      if (!mongoCollection) {
+        throw new Error("MongoDB is not connected.");
+      }
+
       const cursor = mongoCollection.find(filter, {
         projection,
         sort,
@@ -94,24 +125,59 @@ const app = createMcpExpressApp({
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/health", (_req, res) => {
-  res.status(200).json({ ok: true });
+  const missingEnv = getMissingEnv(mcpRequiredEnv);
+  const ready = isMcpReady();
+
+  res.status(200).json({
+    ok: true,
+    ready,
+    missingEnv,
+    mongoConnected: Boolean(mongoCollection),
+    authConfigured: Boolean(authMiddleware),
+    mongoError: mongoConnectError?.message || null,
+  });
 });
 
 app.get("/.well-known/oauth-protected-resource", (_req, res) => {
+  if (!auth0Domain) {
+    res.status(503).json({ error: "AUTH0_DOMAIN is not configured." });
+    return;
+  }
+
   res.status(200).json({
     resource: `${MCP_BASE_URL}/mcp`,
-    authorization_servers: [`https://${process.env.AUTH0_DOMAIN}`],
+    authorization_servers: [`https://${auth0Domain}`],
     bearer_methods_supported: ["header"],
   });
 });
 
 app.get("/.well-known/openid-configuration", (_req, res) => {
-  res.redirect(302, `https://${process.env.AUTH0_DOMAIN}/.well-known/openid-configuration`);
+  if (!auth0Domain) {
+    res.status(503).json({ error: "AUTH0_DOMAIN is not configured." });
+    return;
+  }
+  res.redirect(302, `https://${auth0Domain}/.well-known/openid-configuration`);
 });
 
 const transports = new Map();
 
-app.all("/mcp", authMiddleware, async (req, res) => {
+app.all("/mcp", (req, res, next) => {
+  if (!isMcpReady()) {
+    res.status(503).json({
+      error: "MCP server is not ready. Check /health for readiness details.",
+    });
+    return;
+  }
+
+  if (!authMiddleware) {
+    res.status(503).json({ error: "Auth middleware is not configured." });
+    return;
+  }
+
+  authMiddleware(req, res, next);
+});
+
+app.all("/mcp", async (req, res) => {
   try {
     const sessionId = req.headers["mcp-session-id"];
     let transport = sessionId ? transports.get(sessionId) : undefined;
@@ -180,3 +246,5 @@ app.use((err, req, res, _next) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Mongo MCP server listening on port ${PORT}`);
 });
+
+await initializeMongoConnection();
